@@ -52,37 +52,14 @@ fn build_pager_command(pager_cmd: &str) -> Command {
         cmd.arg("--RAW-CONTROL-CHARS");       // -R  interpret ANSI sequences
         cmd.arg("--quit-if-one-screen");      // -F  exit if content fits one screen
         cmd.arg("--no-init");                 // -X  don't clear screen on exit
+        cmd.arg("--mouse");                   // enable mouse wheel scrolling
+        cmd.arg("--wheel-lines=3");           // 3 lines per wheel tick (bat default)
 
         // UTF-8 charset for correct Unicode box-drawing and emoji
         cmd.env("LESSCHARSET", "utf-8");
-
-        // Respect user's LESS env var (appended, not overridden)
-        // less reads LESS automatically so we don't need to do anything special
-
-        // Mouse support: bat adds --mouse for less ≥ 581
-        if less_version().unwrap_or(0) >= 581 {
-            cmd.arg("--mouse");
-            cmd.arg("--wheel-lines=3");
-        }
     }
 
     cmd
 }
 
-/// Parse `less --version` output to get the version number.
-/// Returns None if less is unavailable or version can't be parsed.
-fn less_version() -> Option<u32> {
-    let out = Command::new("less")
-        .arg("--version")
-        .output()
-        .ok()?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    // First line is "less NNN ..."
-    let first_line = stdout.lines().next()?;
-    first_line
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
-}
 
