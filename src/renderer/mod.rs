@@ -70,6 +70,9 @@ struct RenderContext {
     list_depth: usize,          // nesting depth (0 = not in list)
     list_ordered: Vec<bool>,    // whether each depth is ordered
     list_counters: Vec<usize>,  // current item number per ordered depth
+    in_item: bool,              // currently rendering a list item
+    item_content: String,       // accumulated item text (first line)
+    item_extra: String,         // accumulated sub-lists/extra output within item
 
     // Blockquote depth
     bq_depth: usize,
@@ -100,6 +103,9 @@ impl RenderContext {
             list_depth: 0,
             list_ordered: Vec::new(),
             list_counters: Vec::new(),
+            in_item: false,
+            item_content: String::new(),
+            item_extra: String::new(),
             bq_depth: 0,
             in_link: false,
             link_url: String::new(),
@@ -143,16 +149,18 @@ impl RenderContext {
 
     fn flush_inline_buf(&mut self) {
         if !self.inline_buf.is_empty() {
-            // Apply blockquote prefix if needed
-            if self.bq_depth > 0 && !self.in_table {
+            let text = std::mem::take(&mut self.inline_buf);
+            if self.in_item {
+                // Inside a list item: accumulate into item_content
+                self.item_content.push_str(&text);
+            } else if self.bq_depth > 0 && !self.in_table {
                 let prefix = format!(
                     "{}{}{} ",
                     BLOCKQUOTE,
                     "▎ ".repeat(self.bq_depth),
                     RESET
                 );
-                // Prefix every line in the buffer
-                let prefixed = self.inline_buf
+                let prefixed = text
                     .lines()
                     .map(|l| format!("{}{}", prefix, l))
                     .collect::<Vec<_>>()
@@ -160,9 +168,8 @@ impl RenderContext {
                 self.output.push_str(&prefixed);
                 self.output.push('\n');
             } else {
-                self.output.push_str(&self.inline_buf);
+                self.output.push_str(&text);
             }
-            self.inline_buf.clear();
         }
     }
 
@@ -308,6 +315,14 @@ impl RenderContext {
 
             Tag::List(start) => {
                 self.flush_inline_buf();
+                // If we're inside an item and a sublist starts, flush item_content
+                // so we can emit the bullet before the sublist lines
+                if self.in_item && !self.item_content.is_empty() {
+                    let bullet = self.make_bullet(&self.item_content.trim().to_string());
+                    self.item_extra.push_str(&bullet);
+                    self.item_extra.push('\n');
+                    self.item_content.clear();
+                }
                 self.list_depth += 1;
                 self.list_ordered.push(start.is_some());
                 self.list_counters.push(start.unwrap_or(1) as usize);
@@ -315,6 +330,8 @@ impl RenderContext {
 
             Tag::Item => {
                 self.flush_inline_buf();
+                self.in_item = true;
+                self.item_content.clear();
             }
 
             Tag::Table(alignments) => {
@@ -459,48 +476,46 @@ impl RenderContext {
 
             TagEnd::List(_) => {
                 self.flush_inline_buf();
+                // If we're in an item and this list ends, capture its output into item_extra
                 self.list_depth -= 1;
                 self.list_ordered.pop();
                 self.list_counters.pop();
                 if self.list_depth == 0 {
+                    // Top-level list ended; flush item_extra if any
+                    let extra = std::mem::take(&mut self.item_extra);
+                    if !extra.is_empty() {
+                        self.output.push_str(&extra);
+                    }
                     self.output.push('\n');
                 }
             }
 
             TagEnd::Item => {
-                let text = std::mem::take(&mut self.inline_buf);
+                self.flush_inline_buf();
+                let text = std::mem::take(&mut self.item_content);
                 let text = text.trim().to_string();
 
-                let depth = self.list_depth.saturating_sub(1);
-                let indent = "  ".repeat(depth);
-
-                let ordered = self.list_ordered.last().copied().unwrap_or(false);
-                let bullet = if ordered {
-                    let n = self.list_counters.last_mut().unwrap();
-                    let s = format!(
-                        "{}{}{}{}. {}",
-                        indent,
-                        BULLET_COLORS[depth % 3],
-                        n,
-                        RESET,
-                        text
-                    );
-                    *n += 1;
-                    s
+                if !text.is_empty() {
+                    let bullet = self.make_bullet(&text);
+                    if self.list_depth > 1 {
+                        // Nested: accumulate into item_extra of parent
+                        self.item_extra.push_str(&bullet);
+                        self.item_extra.push('\n');
+                    } else {
+                        self.output.push_str(&bullet);
+                        self.output.push('\n');
+                        // Flush any sub-list output
+                        let extra = std::mem::take(&mut self.item_extra);
+                        self.output.push_str(&extra);
+                    }
                 } else {
-                    let b = BULLETS[depth % 3];
-                    format!(
-                        "{}{}{}{} {}",
-                        indent,
-                        BULLET_COLORS[depth % 3],
-                        b,
-                        RESET,
-                        text
-                    )
-                };
-
-                self.output.push_str(&bullet);
-                self.output.push('\n');
+                    // Item was only sub-lists
+                    if self.list_depth <= 1 {
+                        let extra = std::mem::take(&mut self.item_extra);
+                        self.output.push_str(&extra);
+                    }
+                }
+                self.in_item = false;
                 self.style_stack.clear();
             }
 
@@ -532,6 +547,37 @@ impl RenderContext {
             | TagEnd::DefinitionListTitle
             | TagEnd::DefinitionListDefinition => {}
             TagEnd::MetadataBlock(_) => {}
+        }
+    }
+
+    /// Format a list item's text with the appropriate bullet/number prefix.
+    fn make_bullet(&mut self, text: &str) -> String {
+        let depth = self.list_depth.saturating_sub(1);
+        let indent = "  ".repeat(depth);
+        let ordered = self.list_ordered.last().copied().unwrap_or(false);
+
+        if ordered {
+            let n = self.list_counters.last_mut().unwrap();
+            let s = format!(
+                "{}{}{}{}. {}",
+                indent,
+                BULLET_COLORS[depth % 3],
+                n,
+                RESET,
+                text
+            );
+            *n += 1;
+            s
+        } else {
+            let b = BULLETS[depth % 3];
+            format!(
+                "{}{}{}{} {}",
+                indent,
+                BULLET_COLORS[depth % 3],
+                b,
+                RESET,
+                text
+            )
         }
     }
 }
